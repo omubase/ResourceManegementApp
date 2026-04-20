@@ -5,6 +5,20 @@
 本書では ER図 / 画面一覧・画面遷移 / API スケッチ の3つをまとめる。
 技術スタックは未確定だが、PostgreSQL＋ORM前提で命名は snake_case テーブル / camelCase フィールドで記述する。
 
+## 変更履歴
+
+- **r2**: 設計レビュー反映
+  - 繰り返し予定（RRULE）対応
+  - `schedules` に `duration_type` を導入、`half_day_slot` と整理
+  - Task と Assignment の相互FK を nullable 化（循環回避）
+  - メンバー離脱時の `status=removed` を追加
+  - 論理削除（`deleted_at`）と監査列（`created_by/updated_by`）を主要テーブルに追加
+  - 予約承認の競合処理を明記
+  - 他テナント公開備品の情報開示範囲を明記
+  - タイムゾーン方針を確定（保存UTC / 表示ユーザーTZ）
+  - 認証方式を MVP は httpOnly session cookie に決定
+- **r1**: 初版
+
 ---
 
 ## 1. ER 図
@@ -23,17 +37,17 @@ erDiagram
     TENANT_MEMBER ||--o{ USER_JOB_TITLE : tagged_with
     JOB_TITLE  ||--o{ USER_JOB_TITLE : applied_to
 
-    USER ||--o{ SCHEDULE : owns
+    TENANT_MEMBER ||--o{ SCHEDULE : owns
 
     TASK ||--o{ TASK_ASSIGNMENT_MEMBER : assigns
     TASK ||--o{ TASK_ASSIGNMENT_EQUIPMENT : assigns
     TASK ||--o{ TASK_VISIBILITY : restricted_by
 
-    TASK_ASSIGNMENT_MEMBER }o--|| USER : for
-    TASK_ASSIGNMENT_MEMBER ||--|| SCHEDULE : generates
+    TASK_ASSIGNMENT_MEMBER }o--|| TENANT_MEMBER : for
+    TASK_ASSIGNMENT_MEMBER ||--o| SCHEDULE : generates
 
     TASK_ASSIGNMENT_EQUIPMENT }o--|| EQUIPMENT : for
-    TASK_ASSIGNMENT_EQUIPMENT ||--|| RESERVATION : generates
+    TASK_ASSIGNMENT_EQUIPMENT ||--o| RESERVATION : generates
 
     EQUIPMENT ||--o{ RESERVATION : has
     USER      ||--o{ RESERVATION : reserves
@@ -47,8 +61,9 @@ erDiagram
 | id | uuid PK | |
 | name | text | |
 | plan | text | free/pro 等（将来） |
+| default_timezone | text | IANA TZ 名（例: `Asia/Tokyo`）。UIの既定表示TZ |
 | settings | jsonb | |
-| created_at | timestamptz | |
+| created_at / updated_at | timestamptz | |
 
 #### `users`（グローバル。複数テナントに所属しうる）
 | column | type | note |
@@ -56,8 +71,10 @@ erDiagram
 | id | uuid PK | |
 | email | citext UNIQUE | |
 | name | text | |
+| timezone | text | ユーザー個別TZ。未設定時はテナント既定 |
 | auth_provider | text | email/google/ms… |
-| created_at | timestamptz | |
+| password_hash | text NULL | email 認証時 |
+| created_at / updated_at | timestamptz | |
 
 #### `tenant_members`（User × Tenant。1人=1グループ）
 | column | type | note |
@@ -67,8 +84,12 @@ erDiagram
 | user_id | uuid FK→users | |
 | group_id | uuid FK→groups NULL | Owner/Admin等は未所属可 |
 | tenant_role | enum(`owner`,`admin`,`member`,`guest`) | 権限区分 |
-| status | enum(`active`,`invited`,`suspended`) | |
+| status | enum(`active`,`invited`,`suspended`,`removed`) | |
+| removed_at | timestamptz NULL | 除名日時（監査用） |
 | UNIQUE (tenant_id, user_id) |
+
+※ メンバー離脱時は物理削除せず `status=removed` とし、
+紐づく schedules/tasks/reservations のデータを保持する（監査目的）。
 
 #### `groups`
 | column | type | note |
@@ -98,18 +119,26 @@ erDiagram
 |---|---|---|
 | id | uuid PK | |
 | tenant_id | uuid FK | |
-| owner_user_id | uuid FK→users | |
+| owner_member_id | uuid FK→tenant_members | 離脱後も参照可（status=removed） |
 | title | text | |
 | description | text | |
-| start_at | timestamptz | |
-| end_at | timestamptz | |
-| all_day | bool | |
-| half_day | enum(`am`,`pm`) NULL | all_day=true の時のみ使用 |
+| duration_type | enum(`timed`,`half_day`,`all_day`) | 時間指定 / 半日 / 終日 |
+| start_at | timestamptz | UTC。half_day/all_day は日の0:00に正規化 |
+| end_at | timestamptz | UTC |
+| half_day_slot | enum(`am`,`pm`) NULL | `duration_type=half_day` の時のみ必須 |
 | source_type | enum(`personal`,`task`) | |
 | source_task_id | uuid FK→tasks NULL | Task連動時 |
+| source_assignment_id | uuid FK→task_assignment_members NULL | 1対1 |
 | visibility | enum(`tenant`,`group`,`private`) | |
+| recurrence_rule | text NULL | iCal RRULE 文字列 |
+| recurrence_parent_id | uuid FK→schedules NULL | 例外インスタンス（親の特定回を上書き） |
+| original_start_at | timestamptz NULL | 例外インスタンスの元の開始時刻 |
+| created_by | uuid FK→users | 監査 |
+| updated_by | uuid FK→users | 監査 |
+| deleted_at | timestamptz NULL | 論理削除 |
 | created_at / updated_at | timestamptz | |
-| INDEX (tenant_id, owner_user_id, start_at) |
+| INDEX (tenant_id, owner_member_id, start_at) WHERE deleted_at IS NULL |
+| CHECK (duration_type='half_day') = (half_day_slot IS NOT NULL) |
 
 #### `tasks`（業務）
 | column | type | note |
@@ -118,11 +147,13 @@ erDiagram
 | tenant_id | uuid FK | |
 | title | text | |
 | description | text | |
-| start_at | timestamptz | |
-| end_at | timestamptz | |
+| start_at | timestamptz | UTC |
+| end_at | timestamptz | UTC |
 | all_day | bool | |
 | visibility_type | enum(`tenant`,`restricted`) | |
-| created_by | uuid FK→users | |
+| created_by | uuid FK→users | 作成者（常に edit 可） |
+| updated_by | uuid FK→users | |
+| deleted_at | timestamptz NULL | 論理削除 |
 | created_at / updated_at | timestamptz | |
 
 #### `task_visibilities`（visibility_type='restricted' の時のみ使用）
@@ -139,10 +170,11 @@ erDiagram
 |---|---|---|
 | id | uuid PK | |
 | task_id | uuid FK | |
-| user_id | uuid FK | |
-| start_at / end_at | timestamptz | task の一部期間割当を許容 |
-| all_day / half_day | — | |
-| schedule_id | uuid FK→schedules | 自動生成された予定ID |
+| member_id | uuid FK→tenant_members | |
+| start_at / end_at | timestamptz NULL | NULL の場合は task の期間を継承 |
+| duration_type / half_day_slot | — | schedule と同じ |
+| schedule_id | uuid FK→schedules NULL | 作成トランザクション内で埋める |
+| UNIQUE (task_id, member_id) |
 
 #### `task_assignment_equipments`
 | column | type | note |
@@ -150,8 +182,14 @@ erDiagram
 | id | uuid PK | |
 | task_id | uuid FK | |
 | equipment_id | uuid FK | |
-| start_at / end_at | timestamptz | |
-| reservation_id | uuid FK→reservations | 自動生成された予約ID |
+| start_at / end_at | timestamptz NULL | NULL の場合は task 期間継承 |
+| reservation_id | uuid FK→reservations NULL | 作成トランザクション内で埋める |
+| UNIQUE (task_id, equipment_id) |
+
+※ `schedule_id` / `reservation_id` を NULL 許容にしたのは、Schedule と
+Assignment の相互参照による循環を避けるため。作成は同一トランザクション
+内で `INSERT assignment (..., schedule_id=NULL) → INSERT schedule → UPDATE
+assignment.schedule_id` の順で行う。
 
 #### `equipments`
 | column | type | note |
@@ -161,7 +199,8 @@ erDiagram
 | name / category / location | text | |
 | share_scope | enum(`tenant_only`,`public`) | |
 | cross_tenant_policy | enum(`approval`,`free`) | 備品ごとに設定 |
-| created_at | timestamptz | |
+| deleted_at | timestamptz NULL | 論理削除（既存予約は保持） |
+| created_at / updated_at | timestamptz | |
 
 #### `reservations`
 | column | type | note |
@@ -171,20 +210,70 @@ erDiagram
 | reserver_user_id | uuid FK→users | |
 | reserver_tenant_id | uuid FK→tenants | 他テナント予約時は所有と異なる |
 | task_id | uuid FK→tasks NULL | Task由来の場合 |
-| start_at / end_at | timestamptz | |
+| source_assignment_id | uuid FK→task_assignment_equipments NULL | 1対1 |
+| start_at / end_at | timestamptz | UTC |
 | status | enum(`pending`,`confirmed`,`rejected`,`cancelled`) | 承認制/自由/自テナントで遷移が変わる |
 | note | text | |
+| created_at / updated_at | timestamptz | |
 | EXCLUDE (equipment_id WITH =, tstzrange(start_at,end_at) WITH &&) WHERE status='confirmed' | 重複予約を防止 |
 
 ### 1.2 データ整合ルール（アプリ層）
 
-- **Task の時間変更 → 紐づく schedules / reservations を同期更新**（`task_assignment_members.schedule_id` 経由で1対1）
-- **Task の assignments が追加/削除** → schedule / reservation も作成/削除
-- **自テナント予約** は即 `confirmed`
-- **他テナント予約**:
-  - `cross_tenant_policy = free` → 即 `confirmed`
-  - `cross_tenant_policy = approval` → `pending` → 所有テナントAdminが `confirmed|rejected`
-- **予定取得時の可視性フィルタ** はアプリ層 or DB関数で統一
+#### Task と Schedule / Reservation の同期
+
+- **Task の assignments が追加/削除** → schedule / reservation を作成/削除
+- **Task の期間を変更**:
+  - assignment 側の `start_at/end_at` が NULL（Task期間を継承）の場合 → 紐づく schedule/reservation も追随
+  - assignment 側に個別の期間が設定されている場合 → **保持**（個別調整は尊重される）
+- **Task 由来の Schedule の編集ルール**:
+  - `title` / `description` は Task 側からのみ編集可（Task を正とする）
+  - 個別の開始時刻調整はAssignment側で行う（assignment を PATCH → schedule が再計算される）
+  - ユーザーが自分の schedule 画面で直接編集はできない
+
+#### 予約承認の競合処理
+
+- `EXCLUDE` 制約は `status='confirmed'` のみ対象 → 同時間帯に `pending` が複数存在しうる
+- Admin が `approve` するときは **トランザクション内で再度重複チェック**を行い、
+  既に他の予約が confirmed なら 409 Conflict を返す
+- その際、却下しきれなかった同時間帯の他 pending 予約は **UI に「他の承認により要再検討」フラグ**を表示
+
+#### 自テナント / 他テナント 予約の遷移
+
+| 起点 | 初期 status |
+|---|---|
+| 自テナント内予約 | `confirmed` |
+| 他テナント予約 `cross_tenant_policy=free` | `confirmed` |
+| 他テナント予約 `cross_tenant_policy=approval` | `pending` → 所有テナント Admin が `confirmed` or `rejected` |
+
+#### 可視性フィルタ
+
+- 予定取得時の可視性制御は、Postgres の VIEW または アプリ層のクエリビルダで統一
+- **他テナントからの公開備品閲覧時**:
+  - 予約スロットの「空き / 使用中」のみ開示
+  - 予約者名・note・紐づく Task 情報は**開示しない**
+  - 自分自身の他テナント予約は表示（参照元テナント情報を含む）
+
+#### タイムゾーン方針
+
+- **保存**: すべて UTC (`timestamptz`)
+- **表示**:
+  - 自テナント内: ユーザーの `users.timezone` > `tenants.default_timezone`
+  - 他テナント備品の予約画面: 所有テナントの `default_timezone` と自分の TZ を併記
+- **入力**: クライアント側で現在のTZをUTCに変換して送信
+
+#### 論理削除 / 監査
+
+- `tasks`, `schedules`, `equipments` は `deleted_at` による論理削除
+- `reservations` は削除せず `status=cancelled`
+- `tenant_members` は除名時 `status=removed, removed_at=now()`
+- 主要テーブルは `created_by`, `updated_by` を保持
+
+#### 認可サマリ（タスクの edit 権限）
+
+以下のいずれかに該当すれば edit 可：
+1. `tenant_members.tenant_role` が `owner` または `admin`
+2. `tasks.created_by` と一致（＝作成者）
+3. `task_visibilities` に `permission='edit'` のエントリが該当（user / group / job_title のいずれか）
 
 ---
 
@@ -290,10 +379,11 @@ REST / tRPC いずれでも実装可能。以下は REST 形式で表現。
 
 | Method | Path | 備考 |
 |---|---|---|
-| GET   | `/api/tenants/:tenantId/schedules` | `?from=&to=&groupIds=&jobTitleIds=&userIds=&kind=` |
-| POST  | `/api/tenants/:tenantId/schedules` | 個人予定作成（source_type=personal） |
-| PATCH | `/api/tenants/:tenantId/schedules/:id` | 編集（source_type=task は不可、Task側で操作） |
-| DELETE| `/api/tenants/:tenantId/schedules/:id` | 削除 |
+| GET   | `/api/tenants/:tenantId/schedules` | `?from=&to=&groupIds=&jobTitleIds=&memberIds=&kind=` 範囲クエリ、pagination無し |
+| POST  | `/api/tenants/:tenantId/schedules` | 個人予定作成（source_type=personal）。`recurrence_rule` 対応 |
+| PATCH | `/api/tenants/:tenantId/schedules/:id` | 編集（source_type=task は拒否 → 409、Task/Assignment側で操作） |
+| DELETE| `/api/tenants/:tenantId/schedules/:id` | 論理削除（deleted_at） |
+| POST  | `/api/tenants/:tenantId/schedules/:id/exceptions` | 繰り返し予定の特定回を上書き（recurrence_parent_id） |
 
 ### 3.4 業務 (Tasks)
 
@@ -319,10 +409,12 @@ REST / tRPC いずれでも実装可能。以下は REST 形式で表現。
 | POST  | `/api/tenants/:tenantId/equipments/:id/reservations` | 単独予約（Task外） |
 | PATCH | `/api/tenants/:tenantId/reservations/:id` | 編集（重複チェック） |
 | DELETE| `/api/tenants/:tenantId/reservations/:id` | 取消 |
-| POST  | `/api/tenants/:tenantId/reservations/:id/approve` | 承認（Admin） |
+| POST  | `/api/tenants/:tenantId/reservations/:id/approve` | 承認（Admin）。**トランザクション内で重複再チェック、衝突時409** |
 | POST  | `/api/tenants/:tenantId/reservations/:id/reject`  | 却下（Admin） |
 | GET   | `/api/public-equipments` | 他テナント公開備品の検索 |
+| GET   | `/api/public-equipments/:id/availability` | 時間帯の空き状況のみ（予約者情報は含まない） |
 | POST  | `/api/public-equipments/:id/reservations` | 他テナント備品の予約（policyに応じpending/confirmed） |
+| GET   | `/api/me/outgoing-reservations` | 自分が他テナント備品に出した予約一覧（status含む） |
 
 ### 3.6 共通レスポンス形
 
@@ -333,43 +425,60 @@ REST / tRPC いずれでも実装可能。以下は REST 形式で表現。
     {
       "id": "uuid",
       "title": "要件定義MTG",
-      "ownerUserId": "uuid",
-      "startAt": "2026-04-20T09:00:00Z",
-      "endAt": "2026-04-20T10:30:00Z",
-      "allDay": false,
-      "halfDay": null,
+      "ownerMemberId": "uuid",
+      "startAt": "2026-04-20T09:00:00Z",   // UTC
+      "endAt":   "2026-04-20T10:30:00Z",
+      "durationType": "timed",              // timed | half_day | all_day
+      "halfDaySlot": null,
       "sourceType": "task",
       "sourceTaskId": "uuid",
-      "visibility": "tenant"
+      "visibility": "tenant",
+      "recurrenceRule": null,
+      "editable": false                     // task由来は読み取り専用
     }
-  ],
-  "nextCursor": null
+  ]
+  // from/to 範囲クエリのためページネーションなし
 }
 ```
 
 ### 3.7 認可方針（全APIに適用）
 
-- `tenantId` の所属検証（`tenant_members.status = active`）
+- **認証方式（MVP）**: httpOnly cookie によるセッション認証。将来 OAuth/SSO を追加可能な `auth_provider` カラムを用意済み
+- **テナント検証**: `tenantId` に対して `tenant_members.status = 'active'` のレコードが必須
 - 操作ごとの要求ロール:
   - マスタ系（groups, job_titles, members, tenant settings）: `owner|admin`
   - schedules: 本人 or Admin（他人の予定は view のみ、visibility順守）
-  - tasks: 作成者 or Admin、`task_visibilities` で view/edit を制御
+  - tasks: §1.2「認可サマリ」参照（owner/admin/作成者/`task_visibilities`）
   - reservations: 予約者本人 or Admin、他テナント予約の承認は所有テナントAdmin
 
 ---
 
-## 4. 未確定事項（実装着手前に決めたい）
+## 4. 決定事項 / 保留事項
+
+### 4.1 本設計で決定した方針
+
+- タイムゾーン: 保存=UTC、表示=ユーザーTZ（未設定時はテナント既定TZ）
+- 論理削除: tasks/schedules/equipments は `deleted_at`、reservations は `status=cancelled`
+- メンバー離脱: `tenant_members.status=removed`（物理削除しない）
+- 繰り返し予定: iCal RRULE 文字列 + 例外インスタンス（`recurrence_parent_id`）
+- Task 由来 Schedule の編集: Task/Assignment 側からのみ編集可
+- 予約承認の競合: approve トランザクション内で再チェック、409 で返す
+- 他テナント公開備品の閲覧: 空き状況のみ、予約者詳細は秘匿
+- 認証: MVP では httpOnly cookie のセッション方式
+
+### 4.2 保留（MVP では仮決定、Phase 2 以降で見直し）
 
 1. **技術スタック**（Next.js＋Postgres＋Prisma を仮推奨）
-2. **リアルタイム性**（共同編集まで必要か、ポーリングで十分か）
-3. **通知**（Phase 3 / メール or Webプッシュ）
-4. **カレンダーUIライブラリ**（FullCalendar / 自作）
-5. **タイムゾーン方針**（保存=UTC、表示=テナントタイムゾーン or ユーザー設定）
+2. **リアルタイム同期**（MVP はポーリング or SWR、共同編集は Phase 3）
+3. **通知**（Phase 3 / メール → Web Push → 他）
+4. **カレンダーUIライブラリ**（FullCalendar を仮推奨、自作の自由度と比較要）
+5. **添付ファイル・コメント**（Phase 2 以降）
+6. **監査ログテーブル**（MVP は created_by/updated_by のみ、専用テーブルは Phase 3）
 
 ---
 
 ## 5. 次のステップ
 
-- 本設計のレビュー → 修正反映
-- 技術スタックを確定
+- 技術スタックの確定（Next.js＋Postgres＋Prisma で良いか）
 - スキャフォールド作成（DBスキーマ、認証、最小カレンダー画面）
+- Phase 1 のタスク分解と見積もり
