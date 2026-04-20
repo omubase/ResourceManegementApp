@@ -1,0 +1,356 @@
+// Prisma schema — Resource Management App
+// Matches docs/design.md (r2)
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ---- Enums ----
+
+enum TenantRole {
+  owner
+  admin
+  member
+  guest
+}
+
+enum MemberStatus {
+  active
+  invited
+  suspended
+  removed
+}
+
+enum DurationType {
+  timed
+  half_day
+  all_day
+}
+
+enum HalfDaySlot {
+  am
+  pm
+}
+
+enum ScheduleSource {
+  personal
+  task
+}
+
+enum ScheduleVisibility {
+  tenant
+  group
+  private
+}
+
+enum TaskVisibilityType {
+  tenant
+  restricted
+}
+
+enum VisibilitySubjectType {
+  group
+  job_title
+  user
+}
+
+enum VisibilityPermission {
+  view
+  edit
+}
+
+enum ShareScope {
+  tenant_only
+  public
+}
+
+enum CrossTenantPolicy {
+  approval
+  free
+}
+
+enum ReservationStatus {
+  pending
+  confirmed
+  rejected
+  cancelled
+}
+
+// ---- Core ----
+
+model Tenant {
+  id              String   @id @default(uuid()) @db.Uuid
+  name            String
+  plan            String   @default("free")
+  defaultTimezone String   @default("Asia/Tokyo") @map("default_timezone")
+  settings        Json     @default("{}")
+  createdAt       DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt       DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  groups        Group[]
+  jobTitles     JobTitle[]
+  members       TenantMember[]
+  schedules     Schedule[]
+  tasks         Task[]
+  equipments    Equipment[]
+  reservationsAsReserver Reservation[] @relation("ReserverTenant")
+
+  @@map("tenants")
+}
+
+model User {
+  id           String   @id @default(uuid()) @db.Uuid
+  email        String   @unique @db.Citext
+  name         String
+  timezone     String?
+  authProvider String   @default("email") @map("auth_provider")
+  passwordHash String?  @map("password_hash")
+  createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt    DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  tenantMemberships TenantMember[]
+  createdTasks      Task[]         @relation("TaskCreator")
+  updatedTasks      Task[]         @relation("TaskUpdater")
+  createdSchedules  Schedule[]     @relation("ScheduleCreator")
+  updatedSchedules  Schedule[]     @relation("ScheduleUpdater")
+  reservations      Reservation[]  @relation("Reserver")
+
+  @@map("users")
+}
+
+model TenantMember {
+  id         String       @id @default(uuid()) @db.Uuid
+  tenantId   String       @map("tenant_id") @db.Uuid
+  userId     String       @map("user_id") @db.Uuid
+  groupId    String?      @map("group_id") @db.Uuid
+  tenantRole TenantRole   @map("tenant_role")
+  status     MemberStatus @default(active)
+  removedAt  DateTime?    @map("removed_at") @db.Timestamptz(6)
+  createdAt  DateTime     @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt  DateTime     @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  tenant     Tenant               @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  user       User                 @relation(fields: [userId], references: [id], onDelete: Cascade)
+  group      Group?               @relation(fields: [groupId], references: [id], onDelete: SetNull)
+  jobTitles  UserJobTitle[]
+  schedules  Schedule[]           @relation("ScheduleOwner")
+  assignments TaskAssignmentMember[]
+
+  @@unique([tenantId, userId])
+  @@index([tenantId, status])
+  @@map("tenant_members")
+}
+
+model Group {
+  id        String   @id @default(uuid()) @db.Uuid
+  tenantId  String   @map("tenant_id") @db.Uuid
+  name      String
+  sortOrder Int      @default(0) @map("sort_order")
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  tenant  Tenant         @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  members TenantMember[]
+
+  @@index([tenantId])
+  @@map("groups")
+}
+
+model JobTitle {
+  id        String   @id @default(uuid()) @db.Uuid
+  tenantId  String   @map("tenant_id") @db.Uuid
+  name      String
+  color     String?
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  tenant Tenant         @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  users  UserJobTitle[]
+
+  @@index([tenantId])
+  @@map("job_titles")
+}
+
+model UserJobTitle {
+  tenantMemberId String @map("tenant_member_id") @db.Uuid
+  jobTitleId     String @map("job_title_id") @db.Uuid
+
+  tenantMember TenantMember @relation(fields: [tenantMemberId], references: [id], onDelete: Cascade)
+  jobTitle     JobTitle     @relation(fields: [jobTitleId], references: [id], onDelete: Cascade)
+
+  @@id([tenantMemberId, jobTitleId])
+  @@map("user_job_titles")
+}
+
+// ---- Schedules ----
+
+model Schedule {
+  id                  String              @id @default(uuid()) @db.Uuid
+  tenantId            String              @map("tenant_id") @db.Uuid
+  ownerMemberId       String              @map("owner_member_id") @db.Uuid
+  title               String
+  description         String?
+  durationType        DurationType        @map("duration_type")
+  startAt             DateTime            @map("start_at") @db.Timestamptz(6)
+  endAt               DateTime            @map("end_at") @db.Timestamptz(6)
+  halfDaySlot         HalfDaySlot?        @map("half_day_slot")
+  sourceType          ScheduleSource      @default(personal) @map("source_type")
+  sourceTaskId        String?             @map("source_task_id") @db.Uuid
+  sourceAssignmentId  String?             @unique @map("source_assignment_id") @db.Uuid
+  visibility          ScheduleVisibility  @default(tenant)
+  recurrenceRule      String?             @map("recurrence_rule")
+  recurrenceParentId  String?             @map("recurrence_parent_id") @db.Uuid
+  originalStartAt     DateTime?           @map("original_start_at") @db.Timestamptz(6)
+  createdBy           String              @map("created_by") @db.Uuid
+  updatedBy           String              @map("updated_by") @db.Uuid
+  deletedAt           DateTime?           @map("deleted_at") @db.Timestamptz(6)
+  createdAt           DateTime            @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt           DateTime            @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  tenant            Tenant                  @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  ownerMember       TenantMember            @relation("ScheduleOwner", fields: [ownerMemberId], references: [id], onDelete: Cascade)
+  sourceTask        Task?                   @relation(fields: [sourceTaskId], references: [id], onDelete: SetNull)
+  sourceAssignment  TaskAssignmentMember?   @relation("AssignmentSchedule", fields: [sourceAssignmentId], references: [id], onDelete: SetNull)
+  recurrenceParent  Schedule?               @relation("RecurrenceParent", fields: [recurrenceParentId], references: [id], onDelete: SetNull)
+  recurrenceChildren Schedule[]             @relation("RecurrenceParent")
+  creator           User                    @relation("ScheduleCreator", fields: [createdBy], references: [id])
+  updater           User                    @relation("ScheduleUpdater", fields: [updatedBy], references: [id])
+
+  @@index([tenantId, ownerMemberId, startAt])
+  @@index([tenantId, startAt, endAt])
+  @@map("schedules")
+}
+
+// ---- Tasks ----
+
+model Task {
+  id             String             @id @default(uuid()) @db.Uuid
+  tenantId       String             @map("tenant_id") @db.Uuid
+  title          String
+  description    String?
+  startAt        DateTime           @map("start_at") @db.Timestamptz(6)
+  endAt          DateTime           @map("end_at") @db.Timestamptz(6)
+  allDay         Boolean            @default(false) @map("all_day")
+  visibilityType TaskVisibilityType @default(tenant) @map("visibility_type")
+  createdBy      String             @map("created_by") @db.Uuid
+  updatedBy      String             @map("updated_by") @db.Uuid
+  deletedAt      DateTime?          @map("deleted_at") @db.Timestamptz(6)
+  createdAt      DateTime           @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt      DateTime           @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  tenant              Tenant                    @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  creator             User                      @relation("TaskCreator", fields: [createdBy], references: [id])
+  updater             User                      @relation("TaskUpdater", fields: [updatedBy], references: [id])
+  memberAssignments   TaskAssignmentMember[]
+  equipmentAssignments TaskAssignmentEquipment[]
+  visibilities        TaskVisibility[]
+  schedules           Schedule[]
+  reservations        Reservation[]
+
+  @@index([tenantId, startAt])
+  @@map("tasks")
+}
+
+model TaskVisibility {
+  id          String                @id @default(uuid()) @db.Uuid
+  taskId      String                @map("task_id") @db.Uuid
+  subjectType VisibilitySubjectType @map("subject_type")
+  subjectId   String                @map("subject_id") @db.Uuid
+  permission  VisibilityPermission
+
+  task Task @relation(fields: [taskId], references: [id], onDelete: Cascade)
+
+  @@unique([taskId, subjectType, subjectId, permission])
+  @@index([subjectType, subjectId])
+  @@map("task_visibilities")
+}
+
+model TaskAssignmentMember {
+  id            String        @id @default(uuid()) @db.Uuid
+  taskId        String        @map("task_id") @db.Uuid
+  memberId      String        @map("member_id") @db.Uuid
+  startAt       DateTime?     @map("start_at") @db.Timestamptz(6)
+  endAt         DateTime?     @map("end_at") @db.Timestamptz(6)
+  durationType  DurationType? @map("duration_type")
+  halfDaySlot   HalfDaySlot?  @map("half_day_slot")
+  scheduleId    String?       @unique @map("schedule_id") @db.Uuid
+  createdAt     DateTime      @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt     DateTime      @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  task     Task         @relation(fields: [taskId], references: [id], onDelete: Cascade)
+  member   TenantMember @relation(fields: [memberId], references: [id], onDelete: Cascade)
+  schedule Schedule?    @relation("AssignmentSchedule")
+
+  @@unique([taskId, memberId])
+  @@map("task_assignment_members")
+}
+
+model TaskAssignmentEquipment {
+  id             String     @id @default(uuid()) @db.Uuid
+  taskId         String     @map("task_id") @db.Uuid
+  equipmentId    String     @map("equipment_id") @db.Uuid
+  startAt        DateTime?  @map("start_at") @db.Timestamptz(6)
+  endAt          DateTime?  @map("end_at") @db.Timestamptz(6)
+  reservationId  String?    @unique @map("reservation_id") @db.Uuid
+  createdAt      DateTime   @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt      DateTime   @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  task        Task         @relation(fields: [taskId], references: [id], onDelete: Cascade)
+  equipment   Equipment    @relation(fields: [equipmentId], references: [id], onDelete: Cascade)
+  reservation Reservation? @relation("AssignmentReservation")
+
+  @@unique([taskId, equipmentId])
+  @@map("task_assignment_equipments")
+}
+
+// ---- Equipment ----
+
+model Equipment {
+  id                 String            @id @default(uuid()) @db.Uuid
+  tenantId           String            @map("tenant_id") @db.Uuid
+  name               String
+  category           String?
+  location           String?
+  shareScope         ShareScope        @default(tenant_only) @map("share_scope")
+  crossTenantPolicy  CrossTenantPolicy @default(approval) @map("cross_tenant_policy")
+  deletedAt          DateTime?         @map("deleted_at") @db.Timestamptz(6)
+  createdAt          DateTime          @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt          DateTime          @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  tenant       Tenant                    @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  assignments  TaskAssignmentEquipment[]
+  reservations Reservation[]
+
+  @@index([tenantId, shareScope])
+  @@map("equipments")
+}
+
+model Reservation {
+  id                  String            @id @default(uuid()) @db.Uuid
+  equipmentId         String            @map("equipment_id") @db.Uuid
+  reserverUserId      String            @map("reserver_user_id") @db.Uuid
+  reserverTenantId    String            @map("reserver_tenant_id") @db.Uuid
+  taskId              String?           @map("task_id") @db.Uuid
+  sourceAssignmentId  String?           @unique @map("source_assignment_id") @db.Uuid
+  startAt             DateTime          @map("start_at") @db.Timestamptz(6)
+  endAt               DateTime          @map("end_at") @db.Timestamptz(6)
+  status              ReservationStatus @default(pending)
+  note                String?
+  createdAt           DateTime          @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt           DateTime          @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  equipment         Equipment                @relation(fields: [equipmentId], references: [id], onDelete: Cascade)
+  reserverUser      User                     @relation("Reserver", fields: [reserverUserId], references: [id])
+  reserverTenant    Tenant                   @relation("ReserverTenant", fields: [reserverTenantId], references: [id])
+  task              Task?                    @relation(fields: [taskId], references: [id], onDelete: SetNull)
+  sourceAssignment  TaskAssignmentEquipment? @relation("AssignmentReservation", fields: [sourceAssignmentId], references: [id], onDelete: SetNull)
+
+  @@index([equipmentId, startAt, endAt])
+  @@index([reserverTenantId, status])
+  @@map("reservations")
+}
